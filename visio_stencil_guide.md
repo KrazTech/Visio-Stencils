@@ -170,7 +170,68 @@ the stem's anchor end (e.g. `LocPinX F='Width*0'`, `LocPinY F='Height*0.5'`)
 keeps that end planted while the shape grows away from it, and keeps growth
 symmetric about the centerline.
 
-## 7. Validation and testing without Visio
+## 7. 1D line shapes — "drag it like a line"
+
+When the desired interaction is dragging endpoints (a connector, a constrained
+line), build a **1D shape**, not a 2D shape with control handles emulating
+endpoints — this lesson cost a full redesign. Adding BeginX/BeginY/EndX/EndY
+cells to a shape makes it 1D: Visio gives it begin/end arrow handles, body
+dragging, and native endpoint glue.
+
+By default a 1D shape's local frame rotates to follow its endpoints. For
+orthogonal shapes that must stay axis-aligned, use the **non-rotating 1D
+pattern**: `PinX=GUARD(BeginX)`, `PinY=GUARD(BeginY)`, `Angle=GUARD(0)`,
+`Width=GUARD(EndX-BeginX)`, `Height=GUARD(EndY-BeginY)`, `LocPin=GUARD(0)`.
+Width and Height are then *signed* offsets — negative when the end point is
+left of or below the begin point — and `SIGN()`/`ABS()` formulas let one
+geometry serve all four quadrants. Constrain an axis completely by GUARDing an
+endpoint cell: a horizontal-only line is simply `EndY=GUARD(BeginY)`.
+
+Two refinements remove visual clutter. Geometry is allowed to draw **outside**
+the Width×Height frame, so keeping `Height=GUARD(0)` and reading the vertical
+offset from a user cell (`User.DY = EndY-BeginY`) collapses the selection box
+onto the line itself — no rectangle hovering over the empty side of an
+L-shaped route (stroke hit-testing still selects the shape). And
+`NoAlignBox=1` — the cell Visio's own Dynamic Connector uses — suppresses the
+gray feedback rectangle while dragging. Side effects to know: the Size &
+Position window reports Height 0, and alignment tools treat the shape as its
+flat baseline.
+
+Avoid `ObjType=2` unless you *want* Visio's dynamic router to take over the
+routing — for self-routed geometry it would fight your formulas.
+
+## 8. Interactive behavior: controls, state, and safety
+
+Control handles (yellow) are the customization surface, and they have sharp
+edges. The cardinal rule, learned from a handle that produced a negative arc
+radius and exploded the geometry: **clamp every SETATREF assignment**. The
+two-argument form does it: `SETATREF(User.Radius, MAX(0, MIN(Width,
+ABS(SETATREFEXPR(<default>)))))` — `SETATREFEXPR` captures the raw dragged
+coordinate (reference it only once per formula); the surrounding expression
+transforms and clamps it before it is written. Pin a control to one axis by
+GUARDing the other cell (`X=GUARD(Width*1)` makes it slide vertically only).
+Hide a control when it is meaningless via the XCon cell:
+`IF(<condition>, 5, 0)` — value 5 hides the handle, the same trick Microsoft's
+masters use. UX rule: never leave a handle floating where it can be mistaken
+for an endpoint; users will drag it as one.
+
+Shapes can hold **state**. The `EventXFMod` cell fires on every transform
+change (including 1D endpoint moves) and can write other cells via chained
+SETF: `SETF(GetRef(User.Flag), <expr>) + SETF(GetRef(User.LastBY), BeginY) +
+...` — snapshot cells make it possible to detect *which* endpoint moved by
+comparing the live value to the stored copy, enabling behavior like "the bend
+forms at the end being dragged." Two cautions: comparison operators must be
+XML-escaped in formulas (`&lt;`, `&gt;`, `&lt;&gt;`), and event timing cannot
+be tested offline — **always pair event-driven behavior with a manual
+fallback** in an Action section (a right-click menu entry whose Action cell
+runs the same SETF), so a misfiring latch never strands the user.
+
+For snap behavior, prefer **render-side dead zones** over fighting the
+transform: `User.EffH = IF(ABS(<offset>) < threshold, 0, <offset>)` makes the
+geometry collapse to the clean state near zero while the stored value remains
+untouched — an assertive snap with no event machinery at all.
+
+## 9. Validation and testing without Visio
 
 Run the `validate()` suite in the generator after every build. It checks: zip
 integrity; every part parses as XML; every content-type override points to an
@@ -197,10 +258,11 @@ put several variant masters in one stencil — a verbatim known-good master as a
 control plus a ladder of versions stepping one difference at a time toward the
 failing one. One drag-test of each pinpoints the culprit in a single round.
 
-## 8. Checklist for a new shape
+## 10. Checklist for a new shape
 
-Define the geometry in mm with the origin at bottom-left; decide default Width
-and Height (and grid alignment of endpoints, if required). Choose relative rows
+First decide the shape class: 2D (resize-handle interaction) or 1D (endpoint
+interaction) — see section 7. Define the geometry in mm with the origin at
+bottom-left; decide default Width and Height (and grid alignment of endpoints, if required). Choose relative rows
 for static shapes or formula-driven absolute rows for smart resize behavior.
 Build the shape with ID 5, set line formatting, add `T='Connection'` rows on the
 glue points, and optional control handles. Generate the master element with

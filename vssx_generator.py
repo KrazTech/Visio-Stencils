@@ -65,6 +65,44 @@ THE NON-NEGOTIABLE RULES
     handle whose X/Y formulas are SETATREF(Width)/SETATREF(Height).
 10. Multiple subpaths in one Geometry section are fine (repeat MoveTo).
     Open paths: set NoFill=1 in the geometry section AND FillPattern=0.
+11. 1D SHAPES ("drag it like a line"): adding BeginX/BeginY/EndX/EndY cells
+    makes a shape 1D — endpoint arrows, body drag, glue, the native line UX.
+    For AXIS-ALIGNED (non-rotating) 1D shapes, GUARD the transform:
+      PinX=GUARD(BeginX)  PinY=GUARD(BeginY)  Angle=GUARD(0)
+      Width=GUARD(EndX-BeginX)   <- SIGNED; goes negative when end is left
+      Height=GUARD(EndY-BeginY)  or GUARD(0), see rule 12
+      LocPinX=GUARD(0)  LocPinY=GUARD(0)
+    Lock an axis entirely by GUARDing an endpoint cell, e.g. a horizontal-only
+    line uses EndY=GUARD(BeginY).
+12. FLAT FRAME: geometry may draw OUTSIDE the Width x Height frame. Keeping
+    Height=GUARD(0) and carrying the vertical offset in a User cell
+    (User.DY = EndY-BeginY) collapses the selection box onto the line itself —
+    no bounding rectangle over the empty side of an L. Stroke hit-testing
+    still selects the shape. Add NoAlignBox=1 (as Visio's Dynamic Connector
+    does) to suppress the drag-feedback rectangle.
+13. CONTROL HANDLE SAFETY: every SETATREF-driven control MUST clamp its
+    assignment — an unclamped handle dragged past zero once produced a
+    negative radius and exploded the geometry. Use the two-arg form:
+      Y = SETATREF(User.Radius, MAX(0, MIN(Width, ABS(SETATREFEXPR(<default>)))))
+    SETATREFEXPR captures the raw dragged coordinate (use it ONCE per formula);
+    the surrounding expression transforms/clamps it before assignment. Pin a
+    control to one axis with GUARD on the other cell. Hide a control
+    conditionally with XCon formula: IF(<no-op condition>, 5, 0). Never leave
+    a handle floating where it can be mistaken for an endpoint.
+14. STATE & EVENTS: EventXFMod fires on any transform change (including 1D
+    endpoint moves) and can latch state via chained SETF:
+      SETF(GetRef(User.Flag), <expr>) + SETF(GetRef(User.Snapshot), BeginY) + ...
+    Snapshot cells let you detect WHICH endpoint moved (compare BeginY to the
+    stored copy). Always pair event-driven behavior with a manual fallback in
+    an Action section (right-click menu) — events are untestable offline.
+15. SIGNED GEOMETRY & SNAP: SIGN() and ABS() are native ShapeSheet functions;
+    use them to make one geometry serve all four quadrants. Dead-zone snap:
+    User.EffH = IF(ABS(<offset>) < threshold, 0, <offset>) renders flat near
+    zero — an "assertive snap" without touching the stored value. Escape
+    comparison operators in XML formulas: &lt; &gt; &lt;&gt;.
+16. INTERACTION ARCHITECTURE: when handle behavior fights you, change the
+    shape class, not the formulas. "Drag like a line" means a 1D shape with
+    endpoints, not a 2D shape with SETATREF controls emulating endpoints.
 
 The static shell embedded below (document.xml with full stylesheets, pages,
 windows, docProps) is byte-identical to a package verified to open in
@@ -157,6 +195,67 @@ def freeform_resize_control(x_mm, y_mm, prompt="Drag to resize freely"):
             + cell('YDyn', inches(y_mm), 'Controls.Resize.Y', 'MM')
             + cell('XCon', '0') + cell('YCon', '0') + cell('CanGlue', '0')
             + f"<Cell N='Prompt' V='{prompt}'/></Row></Section>")
+
+# --- user cells, actions, generic controls, 1D transforms (rules 11-15) ----
+def user_row(name, v, f=None, u=None):
+    return f"<Row N='{name}'>" + cell('Value', v, f, u) + "<Cell N='Prompt' V=''/></Row>"
+
+def user_section(rows_xml):
+    return "<Section N='User'>" + rows_xml + "</Section>"
+
+def action_row(name, menu, formula):
+    """Right-click menu entry. formula example:
+    SETF(GetRef(User.Flag),1-User.Flag)"""
+    return (f"<Row N='{name}'><Cell N='Action' V='0' F='{formula}'/>"
+            f"<Cell N='Menu' V='{menu}'/><Cell N='Checked' V='0'/>"
+            f"<Cell N='Disabled' V='0'/></Row>")
+
+def actions_section(rows_xml):
+    return "<Section N='Action'>" + rows_xml + "</Section>"
+
+def control_row(name, x_v_mm, y_v_mm, x_f, y_f, prompt, hide_f=None):
+    """Generic yellow control handle. RULE 13: any SETATREF in x_f/y_f must
+    clamp its SETATREFEXPR input; GUARD() the formula of an axis you want
+    pinned; hide_f (optional) goes on XCon, e.g. IF(User.EffR<0.0001,5,0)."""
+    return (f"<Row N='{name}'>"
+            + cell('X', inches(x_v_mm), x_f, 'MM') + cell('Y', inches(y_v_mm), y_f, 'MM')
+            + cell('XDyn', inches(x_v_mm), f'Controls.{name}', 'MM')
+            + cell('YDyn', inches(y_v_mm), f'Controls.{name}.Y', 'MM')
+            + (cell('XCon', '0', hide_f) if hide_f else cell('XCon', '0'))
+            + cell('YCon', '0') + cell('CanGlue', '0')
+            + f"<Cell N='Prompt' V='{prompt}'/></Row>")
+
+def control_section(rows_xml):
+    return "<Section N='Control'>" + rows_xml + "</Section>"
+
+def oneD_transform(begin_mm, end_mm, flat_frame=True,
+                   lock_horizontal=False, lock_vertical=False):
+    """Non-rotating 1D transform block (rules 11-12). begin_mm/end_mm are
+    (x, y) tuples for the master's default endpoint placement.
+    flat_frame=True keeps Height=GUARD(0) — carry the vertical offset in a
+    User cell (User.DY = EndY-BeginY) for geometry instead.
+    lock_horizontal: EndY follows BeginY (line can never tilt).
+    lock_vertical:   EndX follows BeginX."""
+    (bx, by), (ex, ey) = begin_mm, end_mm
+    h = (cell('Height', '0', 'GUARD(0)', 'MM') if flat_frame
+         else cell('Height', inches(ey - by), 'GUARD(EndY-BeginY)', 'MM'))
+    return (cell('PinX', inches(bx), 'GUARD(BeginX)', 'MM')
+            + cell('PinY', inches(by), 'GUARD(BeginY)', 'MM')
+            + cell('Width', inches(ex - bx), 'GUARD(EndX-BeginX)', 'MM') + h
+            + cell('LocPinX', '0', 'GUARD(0)', 'MM') + cell('LocPinY', '0', 'GUARD(0)', 'MM')
+            + cell('Angle', '0', 'GUARD(0)')
+            + cell('FlipX', '0') + cell('FlipY', '0') + cell('ResizeMode', '0')
+            + cell('BeginX', inches(bx), None, 'MM') + cell('BeginY', inches(by), None, 'MM')
+            + cell('EndX', inches(ex), 'GUARD(BeginX)' if lock_vertical else None, 'MM')
+            + cell('EndY', inches(ey), 'GUARD(BeginY)' if lock_horizontal else None, 'MM')
+            + cell('NoAlignBox', '1'))
+
+def line_style(weight_pt=2.25, color='#c00000'):
+    """Shared stroke styling block for line-art shapes."""
+    return (cell('LineWeight', repr(round(weight_pt / 72, 12))) + cell('LineColor', color)
+            + cell('LinePattern', '1') + cell('LineCap', '0') + cell('FillPattern', '0')
+            + cell('QuickStyleLineMatrix', '1') + cell('QuickStyleFillMatrix', '1')
+            + cell('QuickStyleEffectsMatrix', '1') + cell('QuickStyleFontMatrix', '1'))
 
 # ---------------------------------------------------------------------------
 def build_shape(width_mm, height_mm, body_xml,
@@ -299,6 +398,17 @@ def customer_connector_shape():
     return build_shape(W, H, body, line_weight_pt=2.25, line_color='#c00000',
                        pin_at_left_center=True, shape_id=5)
 
+def horizontal_line_shape():
+    """Minimal 1D example (rules 11-12): a horizontal-only draggable line.
+    EndY is GUARDed to BeginY, so end-drags can never tilt it."""
+    L = 20.0
+    geom = ("<Row T='MoveTo' IX='1'>" + cell('X', '0', 'Width*0') + cell('Y', '0', 'Height*0') + "</Row>"
+            "<Row T='LineTo' IX='2'>" + cell('X', inches(L), 'Width*1') + cell('Y', '0', 'Height*0') + "</Row>")
+    return ("<Shape ID='5' Type='Shape' LineStyle='3' FillStyle='3' TextStyle='3'>"
+            + oneD_transform((0, 1.25), (L, 1.25), flat_frame=True, lock_horizontal=True)
+            + line_style()
+            + geometry_section(geom, no_fill=True) + "</Shape>")
+
 if __name__ == '__main__':
     build_stencil('customer_connector_generated.vssx', [{
         'name': 'Customer Connector',
@@ -306,4 +416,10 @@ if __name__ == '__main__':
         'shape_xml': customer_connector_shape(),
         'prompt': 'Stem splits into two equal-radius arcs. Width resizes the stem; height resizes the fork.',
         'keywords': 'customer,connector,splitter,drop',
+    }, {
+        'name': 'Horizontal Line',
+        'width_mm': 20.0, 'height_mm': 2.5,
+        'shape_xml': horizontal_line_shape(),
+        'prompt': 'Horizontal-only line: drag the endpoints; it always stays level.',
+        'keywords': 'line,horizontal',
     }])
